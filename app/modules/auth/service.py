@@ -1,7 +1,9 @@
+import logging
 import time
 import uuid
 from datetime import datetime, timezone
 
+import httpx
 from fastapi import HTTPException, status
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -18,7 +20,8 @@ from app.core.security import (
 )
 from app.modules.auth.models import AuditLog, PersonaEnum, User
 from app.modules.auth.schemas import FREE_EMAIL_DOMAINS, SendOTPRequest, VerifyOTPRequest
-from app.workers.tasks.email import send_otp_email_task
+
+logger = logging.getLogger(__name__)
 
 
 class AuthService:
@@ -46,6 +49,51 @@ class AuthService:
             user_agent=user_agent,
         )
         self.db.add(log)
+
+    async def _dispatch_otp_email(self, email: str, otp: str, purpose: str) -> None:
+        if not settings.RESEND_API_KEY or settings.RESEND_API_KEY.startswith("re_dev_placeholder"):
+            logger.warning(f"[DEV EMAIL OTP] To: {email} | Purpose: {purpose} | OTP: {otp}")
+            return
+
+        subject_map = {
+            "LOGIN": f"{otp} is your Works24 login code",
+            "REGISTER": f"{otp} — Verify your Works24 account",
+            "RESET_PASSWORD": f"{otp} — Reset your Works24 password",
+        }
+
+        html_body = f"""
+        <div style="font-family:Inter,Arial,sans-serif;max-width:480px;margin:0 auto;padding:28px;border:1px solid #E2E8F0;border-radius:12px;">
+          <h2 style="color:#061B3A;margin:0 0 12px;">Works24 Verification Code</h2>
+          <p style="color:#334155;font-size:14px;line-height:1.5;">
+            Use the one-time code below to complete your <strong>{purpose.replace('_', ' ').title()}</strong> request. It expires in 5 minutes.
+          </p>
+          <div style="margin:24px 0;padding:16px;background:#F8FAFC;border:1px dashed #C59B43;border-radius:8px;text-align:center;">
+            <span style="font-size:28px;font-weight:800;letter-spacing:6px;color:#061B3A;">{otp}</span>
+          </div>
+          <p style="color:#64748B;font-size:12px;">If you did not request this code, you can safely ignore this email.</p>
+        </div>
+        """
+
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {settings.RESEND_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": settings.RESEND_FROM_EMAIL,
+                    "to": [email],
+                    "subject": subject_map.get(purpose, f"{otp} is your Works24 code"),
+                    "html": html_body,
+                },
+            )
+            if resp.status_code >= 400:
+                logger.error(f"Resend API failed ({resp.status_code}): {resp.text}")
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Failed to dispatch verification email. Check Resend API configuration.",
+                )
 
     async def send_email_otp(
         self,
@@ -82,7 +130,6 @@ class AuthService:
         existing_user = (await self.db.execute(stmt)).scalar_one_or_none()
 
         if payload.purpose == "RESET_PASSWORD" and not existing_user:
-            # Return generic success to prevent user enumeration
             return
 
         # 3. Store hashed OTP in Redis with 5-minute TTL
@@ -97,8 +144,8 @@ class AuthService:
         )
         await self.redis.expire(otp_key, settings.OTP_EXPIRY_SECONDS)
 
-        # 4. Dispatch async email task to critical_email queue
-        send_otp_email_task.delay(email=email, otp=otp, purpose=payload.purpose)
+        # 4. Dispatch OTP email directly via Resend API
+        await self._dispatch_otp_email(email=email, otp=otp, purpose=payload.purpose)
 
         await self._write_audit(
             action="AUTH_OTP_SENT",
@@ -269,7 +316,6 @@ class AuthService:
         if not session_data:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired or revoked.")
 
-        # REUSE DETECTION: Replay of an already-rotated token triggers full session revocation
         if session_data.get("token_hash") != sha256_hex(raw_refresh_token):
             async for k in self.redis.scan_iter(f"session:{user_id}:*"):
                 await self.redis.delete(k)
