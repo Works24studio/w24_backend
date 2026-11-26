@@ -16,8 +16,8 @@ pgvector==0.3.6
 psycopg2-binary==2.9.10
 
 # Redis & Distributed Task Workers
-redis[hiredis]==6.1.0
-
+redis[hiredis]==5.2.1
+celery[redis]==5.4.0
 
 # Authentication, Cryptography & Resilience
 pyjwt==2.10.1
