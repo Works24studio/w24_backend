@@ -17,8 +17,7 @@ psycopg2-binary==2.9.10
 
 # Redis & Distributed Task Workers
 redis[hiredis]==6.1.0
-celery[redis]==5.5.2
-flower==2.0.1
+
 
 # Authentication, Cryptography & Resilience
 pyjwt==2.10.1
